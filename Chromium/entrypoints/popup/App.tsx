@@ -14,8 +14,8 @@ type CaptureState = "IDLE" | "CAPTURING" | "ERROR" | "LOADING";
 function App() {
   //////////////////////////////////////////////////////////////////////////////////////////////////
   /**
-   * This function runs inside the "world" of the page, meaning it has access to variables
-   * this fetches data, creates objects before returning them
+   * Builds the class objects for the selected subjects from the data fetched by getStudentData.
+   * Runs in the popup, no extra network requests needed.
    */
   const capture = async (classes: Subject[]) => {
     /** 
@@ -72,74 +72,74 @@ function App() {
           return 4;
       }
     };
-    const data = await Promise.all(
-      classes.map(async (course, index) => {
-        return Promise.all(
-          Object.values(course.groups).map(async (group) => {
-            console.log(
-              `Downloading group ${course.description} - ${group.activity_group_code}`
-            );
-            const url = new URL(window.location.href);
-            const token = url.searchParams.get("ss");
-
-            const path_base = window.location.pathname
-              .split("/")
-              .slice(0, -1)
-              .join("/");
-
-            // create url to fetch data from
-            const fetchUrl = new URL(
-              `${url.origin}${path_base}/rest/student/${
-                // @ts-ignore
-                window.data.student.student_code
-              }/subject/${course.subject_code}/group/${
-                group.activity_group_code
-              }/activities/?${"ss"}=${token}`
-            );
-
-            // fetch individual class data
-            const request = await fetch(fetchUrl);
-
-            if (request.status === 200) {
-              let data = await request.json();
-              // create object for class
-              const classs = {
-                id: nanoid(),
-                title: course.description,
-                courseCode: course.callista_code ?? course.subject_code,
-                type: selectType((Object.values(data) as any)[0].activityType),
-                colour: index,
-                options: Object.values(data).map((item: any) => {
-                  const option: any = {
-                    day: item.day_of_week,
-                    start: item.start_time,
-                    duration: item.duration,
-                    location: item.location,
-                    campus_description: item.campus_description,
-                    grouped: false,
-                    grouped_code: "",
-                  };
-                  if (item.activity_code.match(/\d{2}-P[1-9]/g)) {
-                    option.grouped = true;
-                    option.grouped_code = item.activity_code;
-                  }
-                  return option;
-                }),
-              };
-              return classs;
-            } else {
-              throw "Problem retreiving data. Please refresh the page and try again. If the problem persists, please open a new issue on Github.";
-            }
-          })
+    return classes.flatMap((course, index) =>
+      Object.values(course.groups).map((group: any) => {
+        // recordings duplicate the live slot, so skip them
+        const acts = group.activities.filter(
+          (a: any) => !a.parts.some((p: any) => p.recorded)
         );
+        return {
+          id: nanoid(),
+          title: course.description,
+          courseCode: course.callista_code ?? course.subject_code,
+          type: selectType(acts[0]?.parts[0].type),
+          colour: index,
+          options: acts.flatMap((a: any) =>
+            a.parts.map((p: any, i: number) => ({
+              day: p.day,
+              start: p.start,
+              duration: p.duration,
+              location: p.location,
+              campus_description: p.campus,
+              grouped: a.parts.length > 1,
+              grouped_code: a.parts.length > 1 ? `${a.code}-P${i + 1}` : "",
+            }))
+          ),
+        };
       })
     );
-    return data.flat();
   };
 
-  const getStudentData = () => {
-    // @ts-ignore
-    return window.data.student.student_enrolment_sem;
+  const getStudentData = async () => {
+    // student code is already in URLs the page has requested
+    const code = performance
+      .getEntriesByType("resource")
+      .map((e) => e.name.match(/\/rest\/student\/(s\d+)\//i)?.[1])
+      .find(Boolean);
+    const base = location.pathname.split("/").slice(0, -1).join("/");
+    const res = await fetch(`${base}/rest/student/${code}/scheduler/timetable`);
+    if (!res.ok) throw new Error(`timetable ${res.status}`);
+    const { data } = await res.json();
+
+    const out: Record<string, any> = {};
+    for (const s of data) {
+      (out[s.semester] ??= {})[s.subjectCode] = {
+        subject_code: s.subjectCode,
+        description: s.description,
+        callista_code: s.unitCode,
+        groups: Object.fromEntries(
+          s.actGroups.map((g: any) => [
+            g.activityGroupCode,
+            {
+              activity_group_code: g.activityGroupCode,
+              activities: g.activities.map((a: any) => ({
+                code: a.activityCode,
+                parts: a.parts.map((p: any) => ({
+                  type: p.activityType,
+                  recorded: p.recorded,
+                  day: p.dayOfWeek,
+                  start: p.startTime,
+                  duration: p.duration,
+                  location: p.locations[0]?.description ?? "",
+                  campus: p.campus,
+                })),
+              })),
+            },
+          ])
+        ),
+      };
+    }
+    return out;
   };
 
   //////////////////////////////////////////////////////////////////////////////////////////////////
@@ -298,13 +298,12 @@ function App() {
         disabled={captureState() === "CAPTURING"}
         onClick={async () => {
           setCaptureState("CAPTURING");
-          const [{ result }] = await browser.scripting.executeScript({
-            target: { tabId: (await getCurrentTab()).id ?? 0 },
-            func: capture,
-            // @ts-ignore
-            world: "MAIN",
-            args: [classes()],
-          });
+          let result;
+          try {
+            result = await capture(classes());
+          } catch (e) {
+            console.error(e);
+          }
 
           if (!result) {
             setCaptureState("ERROR");
